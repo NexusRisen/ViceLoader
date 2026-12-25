@@ -10,8 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ELF = ROOT / 'raw/LeonidaMenu.elf'
-SRC = ROOT / 'LeonidaMenu/src'
-NOTES = ROOT / 'LeonidaMenu/notes/tables.md'
+SRC = ROOT / 'ViceMenu/src'
+NOTES = ROOT / 'ViceMenu/notes/tables.md'
 
 # Only layouts whose indexed fields have been identified are emitted here.
 ROWS = {
