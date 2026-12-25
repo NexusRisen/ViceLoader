@@ -14,6 +14,7 @@
 #include <ps5/kernel.h>
 
 #include <elf.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,10 +22,18 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/user.h>
 #include <netinet/in.h>
 #include <unistd.h>
+
+typedef struct notify_request {
+	char useless1[45];
+	char message[3075];
+} notify_request_t;
+
+int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
 
 #include "game_offsets.h"
 #include "menu_syms.h" /* MENU_SYM_* offsets of the embedded ViceMenu.elf */
@@ -108,6 +117,37 @@ static void LOG(const char *msg)
 	fputs(msg, f);
 	fputc('\n', f);
 	fclose(f);
+}
+
+static void notify(const char *fmt, ...)
+{
+	notify_request_t req;
+	memset(&req, 0, sizeof(req));
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(req.message, sizeof(req.message), fmt, ap);
+	va_end(ap);
+	sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+static int connect_ps5debug(int timeout_sec)
+{
+	int s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s < 0) return -1;
+	if (timeout_sec > 0) {
+		struct timeval tv = {.tv_sec = timeout_sec, .tv_usec = 0};
+		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	}
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(PS5DEBUG_PORT);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		close(s);
+		return -1;
+	}
+	return s;
 }
 
 static bool send_all(const void *buf, int len)
@@ -204,32 +244,45 @@ static uint64_t rd64(uint64_t addr)
 	return v;
 }
 
-/* Query ps5debug-NG CMD_PROC_MAPS to locate eboot.bin's actual mapped base and .text end. */
+/* Query ps5debug-NG CMD_PROC_MAPS on a dedicated short-lived socket (2s timeout) so it can never
+ * hang or desynchronize the main ps5debug command socket if a build responds differently. */
 static bool detect_eboot_mapping(uint64_t *out_base, uint64_t *out_text_end)
 {
-	struct cmd_proc_maps_packet mp = {(uint32_t)PID};
-	if (!send_cmd(CMD_PROC_MAPS, &mp, sizeof(mp))) return false;
-	if (!recv_status_ok()) return false;
-	uint32_t count = 0;
-	if (!recv_all(&count, sizeof(count)) || count == 0 || count > 65536) return false;
+	int saved_sock = g_sock;
+	int msock = connect_ps5debug(2);
+	if (msock < 0) return false;
+	g_sock = msock;
 
+	bool ok = false;
 	uint64_t base = 0;
 	uint64_t text_end = 0;
-	for (uint32_t i = 0; i < count; ++i) {
-		struct proc_vm_map_entry e;
-		if (!recv_all(&e, sizeof(e))) return false;
-		e.name[sizeof(e.name) - 1] = '\0';
-		if (base == 0 && (strstr(e.name, "eboot.bin") || (e.start == DEFAULT_GAME_IMAGE_BASE && (e.prot & 4)))) {
-			if (e.prot & 4) { /* PROT_EXEC */
-				base = e.start;
-				text_end = e.end;
+
+	struct cmd_proc_maps_packet mp = {(uint32_t)PID};
+	if (send_cmd(CMD_PROC_MAPS, &mp, sizeof(mp)) && recv_status_ok()) {
+		uint32_t count = 0;
+		if (recv_all(&count, sizeof(count)) && count > 0 && count <= 65536) {
+			for (uint32_t i = 0; i < count; ++i) {
+				struct proc_vm_map_entry e;
+				if (!recv_all(&e, sizeof(e))) break;
+				e.name[sizeof(e.name) - 1] = '\0';
+				if (base == 0 &&
+				    (strstr(e.name, "eboot.bin") || (e.start == DEFAULT_GAME_IMAGE_BASE && (e.prot & 4)))) {
+					if (e.prot & 4) { /* PROT_EXEC */
+						base = e.start;
+						text_end = e.end;
+					}
+				}
 			}
 		}
 	}
+
+	close(msock);
+	g_sock = saved_sock;
 	if (!base) return false;
 	*out_base = base;
 	*out_text_end = text_end;
-	return true;
+	ok = true;
+	return ok;
 }
 
 /* Check whether the instruction stream at `player_ped_id` contains `call native_lock` (0xE8 rel32). */
@@ -400,16 +453,14 @@ int main(void)
 	PID = find_eboot_pid();
 	if (PID < 0) {
 		LOG("game not running (eboot.bin not found)");
+		notify("Vice Loader: GTA VI is not running");
 		return 1;
 	}
 
-	g_sock = socket(AF_INET, SOCK_STREAM, 0);
-	struct sockaddr_in sa = {0};
-	sa.sin_family = AF_INET;
-	sa.sin_port = htons(PS5DEBUG_PORT);
-	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (g_sock < 0 || connect(g_sock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+	g_sock = connect_ps5debug(5);
+	if (g_sock < 0) {
 		LOG("ps5debug-NG not reachable on 127.0.0.1:744 - load ps5debug-NG first");
+		notify("Vice Loader: Load ps5debug-NG first (port 744)");
 		return 2;
 	}
 	snprintf(msg, sizeof(msg), "pid %d, ps5debug-NG ok", PID);
@@ -417,6 +468,7 @@ int main(void)
 
 	if (rd64(CTRL_ADDR) == CTRL_MAGIC) {
 		LOG("Vice Custom Mod already loaded - restart the game before reloading");
+		notify("Vice Loader: Already loaded (L3 + Square)");
 		return 0;
 	}
 
@@ -434,8 +486,12 @@ int main(void)
 	GameOffsets offs;
 	int ppid_site = -1;
 	if (!match_region_profile(eboot_base, &offs, &ppid_site)) {
+		GameOffsets def_offs = kRegionProfiles[0].offsets;
+		game_offsets_rebase(&def_offs, eboot_base);
+		uint64_t got_acq = rd64(def_offs.onacquire_slot);
 		LOG("ERROR: unsupported GTA VI region or patch version - aborting safely (no hooks written)");
 		LOG("Hint: generate a profile for this region/version with tools/gen_region_profile.py");
+		notify("Vice Loader: Unsupported region/patch!\nbase=0x%lx acq=0x%lx", eboot_base, got_acq);
 		return 6;
 	}
 
@@ -446,6 +502,7 @@ int main(void)
 		snprintf(msg, sizeof(msg), "ERROR: kernel_dynlib_resolve failed (usleep=%lx gtod=%lx utc=%lx) - check ps5-payload-sdk FW 14.42 support",
 		         (unsigned long)fn_usleep, (unsigned long)fn_gettimeofday, (unsigned long)fn_utc_to_local);
 		LOG(msg);
+		notify("Vice Loader: SDK resolve failed on this FW");
 		return 7;
 	}
 
@@ -466,14 +523,17 @@ int main(void)
 	LOG(msg);
 	if (!image || !ext) {
 		LOG("alloc failed");
+		notify("Vice Loader: Memory alloc failed");
 		return 3;
 	}
 	if (ctrl != CTRL_ADDR) {
 		LOG("control page did not land at 0x9200000000 - cannot continue");
+		notify("Vice Loader: Control page alloc failed");
 		return 4;
 	}
 	if (!tramp) {
 		LOG("trampoline allocation within rel32 reach failed");
+		notify("Vice Loader: Trampoline alloc failed");
 		return 5;
 	}
 	(void)dbg_protect(PID, image, image_size);
@@ -554,5 +614,9 @@ int main(void)
 	dbg_write(PID, offs.nat_PLAYER_PED_ID + (uint64_t)ppid_site + 1, &rel, sizeof(rel));
 
 	LOG("Vice Custom Mod installed: L3 + Square");
+	if (hud)
+		notify("Vice Custom Mod loaded!\nPress L3 + Square");
+	else
+		notify("Vice Custom Mod loaded (HUD not ready - load into Story Mode first)");
 	return 0;
 }

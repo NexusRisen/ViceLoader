@@ -10,7 +10,7 @@ Ready-to-use binaries compiled with Clang/LLD and the latest `ps5-payload-dev/sd
 
 | File | Size | SHA-256 |
 |---|---|---|
-| `ViceLoader/ViceLoader.elf` | 996,608 bytes | `3A7DFF18BFD79D22E0906B7108A8B1B940E7CC9D8F5DF9FB1ECA38D8872FDE07` |
+| `ViceLoader/ViceLoader.elf` | 996,792 bytes | `520DE849ABDFEE3889E7C3DD99F2E9341762CD44AF948CA36E80B150960AE1FA` |
 | `ViceMenu/ViceMenu.elf` (embedded in `ViceLoader.elf`) | 878,280 bytes | `63D705582A82016BEECC0FE4258135302525A559EA568A70789263193857E3AD` |
 
 ## Quick Start (PS5 FW up to 14.42)
