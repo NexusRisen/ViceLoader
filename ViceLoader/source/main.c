@@ -45,6 +45,7 @@ int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
 /* ps5debug-NG wire protocol (supports PS5 FW up to 14.42 in v1.3.4+) */
 #define PS5DEBUG_PORT 744
 #define PACKET_MAGIC 0xFFAABBCCu
+#define CMD_PROC_LIST 0xBDAA0001u
 #define CMD_PROC_READ 0xBDAA0002u
 #define CMD_PROC_WRITE 0xBDAA0003u
 #define CMD_PROC_MAPS 0xBDAA0004u
@@ -57,6 +58,11 @@ struct cmd_packet {
 	uint32_t magic;
 	uint32_t cmd;
 	uint32_t datalen;
+} __attribute__((packed));
+
+struct proc_list_entry {
+	char name[32];
+	int32_t pid;
 } __attribute__((packed));
 
 struct cmd_proc_rw_packet {
@@ -390,8 +396,38 @@ static uint64_t find_hud(uint64_t hud_list_addr)
 	return best >= 10 ? hud : 0;
 }
 
+/* Query ps5debug-NG CMD_PROC_LIST on a dedicated socket (immune to sysctl sandboxing / kinfo_proc changes on FW 14.42). */
+static int find_eboot_pid_ps5debug(void)
+{
+	int saved_sock = g_sock;
+	int lsock = connect_ps5debug(2);
+	if (lsock < 0) return -1;
+	g_sock = lsock;
+
+	int pid = -1;
+	struct cmd_packet hdr = {PACKET_MAGIC, CMD_PROC_LIST, 0};
+	if (send_all(&hdr, sizeof(hdr)) && recv_status_ok()) {
+		uint32_t count = 0;
+		if (recv_all(&count, sizeof(count)) && count > 0 && count <= 4096) {
+			for (uint32_t i = 0; i < count; ++i) {
+				struct proc_list_entry e;
+				if (!recv_all(&e, sizeof(e))) break;
+				e.name[sizeof(e.name) - 1] = '\0';
+				if (!strcmp(e.name, "eboot.bin") || strstr(e.name, "eboot.bin")) pid = e.pid;
+			}
+		}
+	}
+
+	close(lsock);
+	g_sock = saved_sock;
+	return pid;
+}
+
 static int find_eboot_pid(void)
 {
+	int pid = find_eboot_pid_ps5debug();
+	if (pid >= 0) return pid;
+
 	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
 	size_t len = 0;
 	if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return -1;
@@ -401,7 +437,6 @@ static int find_eboot_pid(void)
 		free(buf);
 		return -1;
 	}
-	int pid = -1;
 	for (size_t off = 0;;) {
 		struct kinfo_proc *kp = (struct kinfo_proc *)(buf + off);
 		int size = kp->ki_structsize;
@@ -450,18 +485,18 @@ int main(void)
 	char msg[0x120];
 	LOG("=== Vice Loader (Vice Custom Mod) starting ===");
 
-	PID = find_eboot_pid();
-	if (PID < 0) {
-		LOG("game not running (eboot.bin not found)");
-		notify("Vice Loader: GTA VI is not running");
-		return 1;
-	}
-
 	g_sock = connect_ps5debug(5);
 	if (g_sock < 0) {
 		LOG("ps5debug-NG not reachable on 127.0.0.1:744 - load ps5debug-NG first");
 		notify("Vice Loader: Load ps5debug-NG first (port 744)");
 		return 2;
+	}
+
+	PID = find_eboot_pid();
+	if (PID < 0) {
+		LOG("game not running (eboot.bin not found via ps5debug-NG or sysctl)");
+		notify("Vice Loader: GTA VI is not running\nStart GTA VI Story Mode first");
+		return 1;
 	}
 	snprintf(msg, sizeof(msg), "pid %d, ps5debug-NG ok", PID);
 	LOG(msg);
