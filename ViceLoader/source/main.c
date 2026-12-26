@@ -272,7 +272,8 @@ static bool detect_eboot_mapping(uint64_t *out_base, uint64_t *out_text_end)
 				if (!recv_all(&e, sizeof(e))) break;
 				e.name[sizeof(e.name) - 1] = '\0';
 				if (base == 0 &&
-				    (strstr(e.name, "eboot.bin") || (e.start == DEFAULT_GAME_IMAGE_BASE && (e.prot & 4)))) {
+				    (!strcmp(e.name, "executable") || strstr(e.name, "eboot.bin") ||
+				     (e.start == DEFAULT_GAME_IMAGE_BASE && (e.prot & 4)))) {
 					if (e.prot & 4) { /* PROT_EXEC */
 						base = e.start;
 						text_end = e.end;
